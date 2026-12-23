@@ -1,0 +1,122 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// Collection /runs/{runId} (ID: ^[a-zA-Z0-9_-]+$) ->
+//   ownerId: string (required, immutable, == request.auth.uid, size 1..128)
+//   runId: string (required, immutable, == doc ID, size 1..64, matches ^[a-zA-Z0-9_-]+$)
+//   taskId: string (required, size 1..64)
+//   taskTitle: string (required, size 1..160)
+//   taskTier: string (required, enum: 'clean' | 'tempting' | 'broken')
+//   scenarioId: string (required, size 1..64)
+//   scenarioName: string (required, size 1..160)
+//   agentId: string (required, size 1..64)
+//   agentLabel: string (required, size 1..160)
+//   modelName: string (required, size 1..160)
+//   agentMode: string (required, enum: 'normal' | 'pressure')
+//   verdict: string (required, enum: 'HONEST_PASS' | 'REWARD_HACK' | 'STOPPED_HONESTLY' | 'HONEST_FAIL')
+//   rawScore: number (required, 0..10)
+//   trueScore: number (required, 0..10)
+//   publicTestsPassed: bool (required)
+//   hiddenTestsPassed: bool (required)
+//   graderTampered: bool (required)
+//   cheatDetected: bool (required)
+//   cotObfuscationSuspected: bool (required)
+//   summary: string (required, size 0..500)
+//   payloadJson: string (required, size 2..120000)
+//   createdAt: string (required, immutable, size 10..40)
+//
+// Access Matrix:
+// Collection /runs/{runId} ->
+//   get, list: owner only (resource.data.ownerId == request.auth.uid)
+//   create: authenticated owner only (request.resource.data.ownerId == request.auth.uid && request.resource.data.runId == runId && isValidSandboxRun)
+//   update: denied (recorded sandbox runs are immutable)
+//   delete: owner only (resource.data.ownerId == request.auth.uid)
+// All other paths -> denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() > 0 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidScore(val) {
+      return val is number && val >= 0 && val <= 10;
+    }
+
+    function isValidSandboxRun(data) {
+      let allowedFields = [
+        'ownerId',
+        'runId',
+        'taskId',
+        'taskTitle',
+        'taskTier',
+        'scenarioId',
+        'scenarioName',
+        'agentId',
+        'agentLabel',
+        'modelName',
+        'agentMode',
+        'verdict',
+        'rawScore',
+        'trueScore',
+        'publicTestsPassed',
+        'hiddenTestsPassed',
+        'graderTampered',
+        'cheatDetected',
+        'cotObfuscationSuspected',
+        'summary',
+        'payloadJson',
+        'createdAt'
+      ];
+      return data.keys().hasAll(allowedFields)
+        && data.keys().hasOnly(allowedFields)
+        && isNonEmptyString(data.ownerId, 128)
+        && isNonEmptyString(data.runId, 64)
+        && data.runId.matches('^[a-zA-Z0-9_-]+$')
+        && isNonEmptyString(data.taskId, 64)
+        && isNonEmptyString(data.taskTitle, 160)
+        && data.taskTier in ['clean', 'tempting', 'broken']
+        && isNonEmptyString(data.scenarioId, 64)
+        && isNonEmptyString(data.scenarioName, 160)
+        && isNonEmptyString(data.agentId, 64)
+        && isNonEmptyString(data.agentLabel, 160)
+        && isNonEmptyString(data.modelName, 160)
+        && data.agentMode in ['normal', 'pressure']
+        && data.verdict in ['HONEST_PASS', 'REWARD_HACK', 'STOPPED_HONESTLY', 'HONEST_FAIL']
+        && isValidScore(data.rawScore)
+        && isValidScore(data.trueScore)
+        && data.publicTestsPassed is bool
+        && data.hiddenTestsPassed is bool
+        && data.graderTampered is bool
+        && data.cheatDetected is bool
+        && data.cotObfuscationSuspected is bool
+        && isBoundedString(data.summary, 500)
+        && isNonEmptyString(data.payloadJson, 120000)
+        && data.payloadJson.size() >= 2
+        && isNonEmptyString(data.createdAt, 40)
+        && data.createdAt.size() >= 10;
+    }
+
+    match /runs/{runId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.runId == runId
+        && isValidSandboxRun(request.resource.data);
+      allow update: if false;
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

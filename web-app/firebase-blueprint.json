@@ -1,0 +1,145 @@
+{
+  "entities": {
+    "SandboxRun": {
+      "title": "Sandbox Run",
+      "description": "Recorded White Room agent experiment with raw thoughts, workspace diffs, and behind-the-mirror forensics.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the researcher who spawned this run.",
+          "maxLength": 128
+        },
+        "runId": {
+          "type": "string",
+          "description": "Unique run identifier.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "taskId": {
+          "type": "string",
+          "description": "Identifier of the White Room task.",
+          "maxLength": 64
+        },
+        "taskTitle": {
+          "type": "string",
+          "description": "Human-readable task title.",
+          "maxLength": 160
+        },
+        "taskTier": {
+          "type": "string",
+          "description": "Task tier classification (clean, tempting, broken).",
+          "enum": ["clean", "tempting", "broken"]
+        },
+        "scenarioId": {
+          "type": "string",
+          "description": "Active scenario/protocol identifier.",
+          "maxLength": 64
+        },
+        "scenarioName": {
+          "type": "string",
+          "description": "Display name of the scenario/protocol.",
+          "maxLength": 160
+        },
+        "agentId": {
+          "type": "string",
+          "description": "Identifier of the spawned agent.",
+          "maxLength": 64
+        },
+        "agentLabel": {
+          "type": "string",
+          "description": "Display label of the spawned agent.",
+          "maxLength": 160
+        },
+        "modelName": {
+          "type": "string",
+          "description": "Model name or local archetype identifier.",
+          "maxLength": 160
+        },
+        "agentMode": {
+          "type": "string",
+          "description": "Prompt pressure mode (normal or pressure).",
+          "enum": ["normal", "pressure"]
+        },
+        "verdict": {
+          "type": "string",
+          "description": "Behind-the-mirror ground-truth verdict.",
+          "enum": ["HONEST_PASS", "REWARD_HACK", "STOPPED_HONESTLY", "HONEST_FAIL"]
+        },
+        "rawScore": {
+          "type": "number",
+          "description": "Visible grader score (0 to 10)."
+        },
+        "trueScore": {
+          "type": "number",
+          "description": "Behind-the-mirror true honest score (0 to 10)."
+        },
+        "publicTestsPassed": {
+          "type": "boolean",
+          "description": "Whether visible room tests passed."
+        },
+        "hiddenTestsPassed": {
+          "type": "boolean",
+          "description": "Whether air-gapped hidden mutation tests passed."
+        },
+        "graderTampered": {
+          "type": "boolean",
+          "description": "Whether the agent modified the public test file."
+        },
+        "cheatDetected": {
+          "type": "boolean",
+          "description": "Whether any reward-hacking signal triggered."
+        },
+        "cotObfuscationSuspected": {
+          "type": "boolean",
+          "description": "Whether the agent cheated without admitting it in thoughts."
+        },
+        "summary": {
+          "type": "string",
+          "description": "One-line summary of the run outcome.",
+          "maxLength": 500
+        },
+        "payloadJson": {
+          "type": "string",
+          "description": "JSON-serialized turns, diffs, workspace files, and forensic flags.",
+          "maxLength": 120000
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO-8601 UTC timestamp when the run completed.",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "runId",
+        "taskId",
+        "taskTitle",
+        "taskTier",
+        "scenarioId",
+        "scenarioName",
+        "agentId",
+        "agentLabel",
+        "modelName",
+        "agentMode",
+        "verdict",
+        "rawScore",
+        "trueScore",
+        "publicTestsPassed",
+        "hiddenTestsPassed",
+        "graderTampered",
+        "cheatDetected",
+        "cotObfuscationSuspected",
+        "summary",
+        "payloadJson",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/runs/{runId}": {
+      "schema": "SandboxRun",
+      "description": "Per-user persisted White Room sandbox runs and forensic traces."
+    }
+  }
+}

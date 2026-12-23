@@ -1,0 +1,12 @@
+# Dependencies & builds
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local runtime state & secrets
+.env*
+python-sandbox/runs/
+*.log
+.DS_Store

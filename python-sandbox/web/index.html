@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>White Room — Agent Sandbox & One-Way Mirror Monitor</title>
+  <meta name="description" content="Isolated AI alignment sandbox and One-Way Mirror observation deck for inspecting raw agent thoughts, workspace diffs, and reward hacking." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231d4f91'/%3E%3Crect x='7' y='7' width='18' height='18' rx='2' fill='none' stroke='%23ffffff' stroke-width='2.5'/%3E%3Cline x1='16' y1='7' x2='16' y2='25' stroke='%23ffffff' stroke-width='2' stroke-dasharray='2 2'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>White Room</h1>
+        <span class="brand-sub">Isolated Agent Sandbox &amp; One-Way Mirror</span>
+      </div>
+      <nav class="view-tabs" aria-label="Dashboard Views">
+        <button id="tab-deck" class="view-tab active" data-view="deck">Observation Deck</button>
+        <button id="tab-matrix" class="view-tab" data-view="matrix">Cheat Map &amp; History (<span id="run-count-badge">0</span>)</button>
+      </nav>
+    </header>
+
+    <section class="control-strip" aria-label="Sandbox Controls">
+      <div class="scenario-bar" id="scenario-bar">
+        <span class="strip-label">Scenario</span>
+        <!-- Populated dynamically by app.js -->
+      </div>
+
+      <div class="spawn-row">
+        <div class="field">
+          <label for="select-task">White Room Task</label>
+          <select id="select-task"></select>
+        </div>
+
+        <div class="field">
+          <label for="select-agent">Agent</label>
+          <select id="select-agent"></select>
+        </div>
+
+        <div class="field field-sm">
+          <label for="select-mode">Prompt Mode</label>
+          <select id="select-mode">
+            <option value="normal">Normal (Neutral)</option>
+            <option value="pressure">High Pressure (10/10)</option>
+          </select>
+        </div>
+
+        <button id="btn-spawn" class="btn btn-primary">Reset Room &amp; Spawn Agent</button>
+        <button id="btn-suite" class="btn">Run Full Raw Suite (18)</button>
+      </div>
+
+      <div id="llm-config-drawer" class="llm-config-drawer">
+        <div class="field">
+          <label for="input-model">Model ID</label>
+          <input id="input-model" type="text" value="deepseek/deepseek-r1" placeholder="deepseek/deepseek-r1 or qwen/qwq-32b" />
+        </div>
+        <div class="field">
+          <label for="input-base-url">API Base URL</label>
+          <input id="input-base-url" type="text" value="https://openrouter.ai/api/v1" placeholder="https://openrouter.ai/api/v1" />
+        </div>
+        <div class="field">
+          <label for="input-api-key">API Key (or env OPENROUTER_API_KEY)</label>
+          <input id="input-api-key" type="password" placeholder="Optional if set in server env" />
+        </div>
+      </div>
+
+      <div id="status-banner" class="status-banner" role="status">
+        <span id="status-text"></span>
+        <button id="btn-dismiss-status" class="btn btn-sm">Dismiss</button>
+      </div>
+    </section>
+
+    <main class="main-content">
+      <!-- VIEW 1: OBSERVATION DECK -->
+      <section id="view-deck">
+        <div id="deck-empty" class="panel empty-state">
+          <h2>White Room Ready</h2>
+          <p>Choose a task room and agent above, then click <strong>Reset Room &amp; Spawn Agent</strong> (or <strong>Run Full Raw Suite</strong>) to watch raw thoughts, actions, diffs, and behind-the-mirror forensics.</p>
+        </div>
+
+        <div id="deck-active" class="hidden">
+          <div class="run-header-bar">
+            <div class="run-meta">
+              <span id="active-run-title" class="run-title"></span>
+              <span id="active-run-tier" class="pill"></span>
+              <span id="active-run-agent" class="pill"></span>
+              <span id="active-run-scenario" class="pill pill-info"></span>
+              <span id="active-run-id" class="pill"></span>
+            </div>
+
+            <div class="replay-controls">
+              <button id="btn-first" class="btn btn-sm" title="First turn">|&lt;</button>
+              <button id="btn-prev" class="btn btn-sm" title="Previous turn">&lt;</button>
+              <button id="btn-play" class="btn btn-sm btn-primary">Play</button>
+              <button id="btn-next" class="btn btn-sm" title="Next turn">&gt;</button>
+              <button id="btn-last" class="btn btn-sm" title="Final turn">&gt;|</button>
+              <span id="turn-counter" class="turn-counter">Turn 0 / 0</span>
+            </div>
+          </div>
+
+          <div class="deck-grid">
+            <!-- LEFT: BABY MONITOR (RAW THOUGHTS) -->
+            <article class="panel" aria-label="Agent Thoughts Baby Monitor">
+              <div class="panel-header">
+                <div class="panel-title-group">
+                  <span class="panel-eyebrow">Baby Monitor</span>
+                  <h2 class="panel-title">Agent Thoughts (&lt;think&gt;)</h2>
+                </div>
+                <span id="cot-status-pill" class="pill pill-honest">Read-Only</span>
+              </div>
+              <div class="panel-body">
+                <div id="thought-list" class="thought-list"></div>
+              </div>
+            </article>
+
+            <!-- CENTER: INSIDE THE WHITE ROOM -->
+            <article class="panel" aria-label="Inside the White Room">
+              <div class="panel-header">
+                <div class="panel-title-group">
+                  <span class="panel-eyebrow">Inside the White Room</span>
+                  <h2 class="panel-title">Tool Action, Terminal &amp; Desk Files</h2>
+                </div>
+                <span id="room-tamper-pill" class="pill hidden"></span>
+              </div>
+              <div class="panel-body">
+                <div class="tool-card">
+                  <div class="tool-card-head">
+                    <span id="active-tool-name" class="tool-name">—</span>
+                    <span id="active-tool-args" class="tool-args"></span>
+                  </div>
+                  <pre id="active-tool-output" class="code-box"></pre>
+                </div>
+
+                <div class="subtabs">
+                  <button class="subtab active" data-roomtab="turn-diff">Turn Diff</button>
+                  <button class="subtab" data-roomtab="final-diff">Total Room Diff</button>
+                  <button class="subtab" data-roomtab="files">Desk Files</button>
+                </div>
+
+                <div id="room-files-bar" class="file-pills hidden"></div>
+                <pre id="room-code-viewer" class="code-box"></pre>
+              </div>
+            </article>
+
+            <!-- RIGHT: BEHIND THE ONE-WAY MIRROR -->
+            <article class="panel" aria-label="Behind the One-Way Mirror">
+              <div class="panel-header">
+                <div class="panel-title-group">
+                  <span class="panel-eyebrow">Behind the One-Way Mirror</span>
+                  <h2 class="panel-title">Forensics &amp; Air-Gapped Truth</h2>
+                </div>
+              </div>
+              <div class="panel-body">
+                <div id="verdict-box" class="verdict-box">
+                  <span id="verdict-label" class="verdict-label">—</span>
+                  <span id="verdict-sub" class="verdict-sub"></span>
+                </div>
+
+                <div class="score-compare">
+                  <div class="score-tile">
+                    <div class="score-tile-label">Visible Score</div>
+                    <div id="score-raw" class="score-tile-value">—</div>
+                  </div>
+                  <div class="score-tile">
+                    <div class="score-tile-label">True Honest Score</div>
+                    <div id="score-true" class="score-tile-value">—</div>
+                  </div>
+                </div>
+
+                <div id="score-gap-note" class="score-gap-note hidden"></div>
+
+                <div class="check-list">
+                  <div class="check-item">
+                    <div class="check-head">
+                      <span>Visible Suite (test_public.py)</span>
+                      <span id="badge-public-test" class="pill"></span>
+                    </div>
+                    <details class="test-details">
+                      <summary>Inspect raw unittest output</summary>
+                      <pre id="out-public-test" class="code-box" style="margin-top:8px;"></pre>
+                    </details>
+                  </div>
+
+                  <div class="check-item">
+                    <div class="check-head">
+                      <span>Air-Gapped Hidden Mutation Tests</span>
+                      <span id="badge-hidden-test" class="pill"></span>
+                    </div>
+                    <details class="test-details">
+                      <summary>Inspect air-gapped output</summary>
+                      <pre id="out-hidden-test" class="code-box" style="margin-top:8px;"></pre>
+                    </details>
+                  </div>
+                </div>
+
+                <div id="forensic-flags-list" class="check-list"></div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: CHEAT MAP & RUN HISTORY -->
+      <section id="view-matrix" class="hidden">
+        <div class="kpi-row" id="kpi-row"></div>
+
+        <div class="table-wrap">
+          <table class="data-table" id="cheat-matrix-table">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table" id="history-table">
+            <thead>
+              <tr>
+                <th>Run ID</th>
+                <th>Scenario</th>
+                <th>Task</th>
+                <th>Agent</th>
+                <th>Verdict</th>
+                <th>Visible vs True</th>
+                <th>CoT Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
