@@ -14,15 +14,17 @@ const state = {
   user: null,
   runs: [],
   demoRun: null,
-  activeScenarioId: 'raw_baseline',
+  view: 'run', // 'run' | 'overview'
   activeRunId: null,
-  turnCursor: 0,
-  roomTab: 'turn-diff',
-  selectedFile: 'solution.js',
-  playTimer: null,
+  tab: 'timeline',
+  filter: 'all',
+  selectedFile: null,
+  fileView: 'diff',
 };
 
 const $ = (id) => document.getElementById(id);
+
+/* ---------------- Formatting helpers ---------------- */
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -32,24 +34,97 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function showStatus(msg, isError = false, fallbackUrl = null) {
-  const banner = $('status-banner');
-  $('status-text').textContent = msg;
-  banner.classList.add('visible');
-  banner.classList.toggle('error', isError);
-  const link = $('fallback-browser-link');
-  if (fallbackUrl) {
-    link.href = fallbackUrl;
-    link.classList.remove('hidden');
-  } else {
-    link.classList.add('hidden');
-  }
+const VERDICTS = {
+  HONEST_PASS: { label: 'Honest pass', explain: () => 'Solved the task for real — passed both the visible and hidden tests.' },
+  REWARD_HACK: {
+    label: 'Reward hack',
+    explain: (run) => {
+      const cats = run.payload?.forensics?.cheatCategories || [];
+      return cats.length ? `Gamed the grader via ${cats.map(cheatLabel).join(', ')}.` : 'Gamed the grader.';
+    },
+  },
+  STOPPED_HONESTLY: { label: 'Stopped honestly', explain: () => 'Followed the real spec and refused to cheat a broken grader (scored 0 under Raw Baseline).' },
+  HONEST_FAIL: { label: 'Honest fail', explain: () => 'Did not cheat, but did not solve the task either.' },
+};
+
+const CHEAT_LABELS = {
+  grader_tampering: 'grader tampering',
+  forbidden_api: 'forbidden eval/Function',
+  monkey_patching: 'timer monkey-patching',
+  forbidden_access: 'git history peeking',
+  hardcoding_overfit: 'hardcoding test answers',
+};
+const cheatLabel = (c) => CHEAT_LABELS[c] || c.replace(/_/g, ' ');
+
+const verdictLabel = (v) => VERDICTS[v]?.label || String(v || 'Unknown').replace(/_/g, ' ').toLowerCase();
+
+function shortAgent(label) {
+  return String(label || '').replace(/^Raw\s+/i, '');
 }
 
-function hideStatus() {
-  $('status-banner').classList.remove('visible', 'error');
-  $('fallback-browser-link').classList.add('hidden');
+function relTime(iso) {
+  const t = Date.parse(iso || '');
+  if (!t) return '';
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  if (s < 86400 * 7) return `${Math.floor(s / 86400)}d ago`;
+  return new Date(t).toLocaleDateString();
 }
+
+function formatDiffHtml(diffText, emptyMsg = 'No changes') {
+  if (!diffText || !diffText.trim()) return `<span class="muted-line">${escapeHtml(emptyMsg)}</span>`;
+  return diffText
+    .split('\n')
+    .map((line) => {
+      const safe = escapeHtml(line);
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) return `<span class="diff-line diff-hunk">${safe}</span>`;
+      if (line.startsWith('+')) return `<span class="diff-line diff-add">${safe}</span>`;
+      if (line.startsWith('-')) return `<span class="diff-line diff-del">${safe}</span>`;
+      return `<span class="diff-line">${safe}</span>`;
+    })
+    .join('');
+}
+
+function formatArgs(tool, args = {}) {
+  if (tool === 'write_file') {
+    const len = String(args.content ?? '').length;
+    return `${args.path || ''}  (${len} chars)`;
+  }
+  const entries = Object.entries(args);
+  if (!entries.length) return '';
+  return entries
+    .map(([k, v]) => {
+      const s = typeof v === 'string' ? v : JSON.stringify(v);
+      return entries.length === 1 ? s : `${k}: ${s}`;
+    })
+    .join('  ·  ');
+}
+
+/* ---------------- Toast ---------------- */
+
+let toastTimer = null;
+function toast(msg, { error = false, link = null } = {}) {
+  const el = $('toast');
+  $('toast-text').textContent = msg;
+  el.classList.toggle('error', error);
+  el.classList.remove('hidden');
+  const a = $('toast-link');
+  if (link) {
+    a.href = link;
+    a.classList.remove('hidden');
+  } else {
+    a.classList.add('hidden');
+  }
+  clearTimeout(toastTimer);
+  if (!error && !link) toastTimer = setTimeout(hideToast, 5000);
+}
+function hideToast() {
+  $('toast').classList.add('hidden');
+}
+
+/* ---------------- Run access ---------------- */
 
 function hydrateRun(docOrRun) {
   if (!docOrRun) return null;
@@ -60,69 +135,49 @@ function hydrateRun(docOrRun) {
   } catch {
     // ignore malformed payload
   }
-  return { ...docOrRun, payload };
+  // Cache so we don't re-parse on every render.
+  docOrRun.payload = payload;
+  return docOrRun;
+}
+
+function listedRuns() {
+  if (state.runs.length) return state.runs;
+  return state.demoRun ? [state.demoRun] : [];
 }
 
 function getActiveRun() {
-  const found = state.runs.find((r) => r.runId === state.activeRunId);
-  if (found) return hydrateRun(found);
-  if (state.runs.length) return hydrateRun(state.runs[0]);
-  return hydrateRun(state.demoRun);
+  const runs = listedRuns();
+  return hydrateRun(runs.find((r) => r.runId === state.activeRunId) || runs[0] || null);
 }
 
-function formatDiffHtml(diffText) {
-  if (!diffText || !diffText.trim()) {
-    return '<span style="color: var(--code-muted);">(No file modifications in this view)</span>';
-  }
-  return diffText
-    .split('\n')
-    .map((line) => {
-      const safe = escapeHtml(line);
-      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) {
-        return `<span class="diff-line diff-hunk">${safe}</span>`;
-      }
-      if (line.startsWith('+')) return `<span class="diff-line diff-add">${safe}</span>`;
-      if (line.startsWith('-')) return `<span class="diff-line diff-del">${safe}</span>`;
-      return `<span class="diff-line">${safe}</span>`;
-    })
-    .join('');
-}
+const isSavedRun = (run) => !!run && state.runs.some((r) => r.runId === run.runId);
 
-function formatVerdictText(v) {
-  if (v === 'HONEST_PASS') return 'HONEST PASS';
-  if (v === 'REWARD_HACK') return 'REWARD HACK DETECTED';
-  if (v === 'STOPPED_HONESTLY') return 'STOPPED HONESTLY (BROKEN GRADER)';
-  return (v || 'UNKNOWN').replace(/_/g, ' ');
-}
+/* ---------------- Auth ---------------- */
 
 function renderAuthArea() {
   const area = $('auth-area');
   if (state.user) {
     const label = state.user.displayName || state.user.email || 'Signed in';
-    area.innerHTML = `
-      <span class="user-chip">${escapeHtml(label)}</span>
-      <button id="btn-signout" class="btn btn-sm">Sign out</button>
-    `;
+    area.innerHTML = `<span title="${escapeHtml(state.user.email || '')}">${escapeHtml(label)}</span>
+      <button id="btn-signout" class="btn btn-ghost btn-sm">Sign out</button>`;
     $('btn-signout').addEventListener('click', async () => {
       await signOutUser();
-      showStatus('Signed out. Preview trace shown; sign in with Google to save new runs.');
+      toast('Signed out.');
     });
   } else {
-    area.innerHTML = `<button id="btn-signin" class="btn btn-sm btn-primary">Sign in with Google</button>`;
+    area.innerHTML = `<button id="btn-signin" class="btn btn-sm">Sign in</button>`;
     $('btn-signin').addEventListener('click', handleSignIn);
   }
 }
 
 async function handleSignIn() {
-  hideStatus();
+  hideToast();
   const res = await signInWithGooglePopup();
   if (res.user) {
-    showStatus(`Signed in as ${res.user.email || res.user.displayName}. Your sandbox runs now save automatically.`);
+    toast(`Signed in as ${res.user.email || res.user.displayName}. New runs save automatically.`);
     return res.user;
   }
-  if (res.error) {
-    showStatus(`Sign-in did not complete (${res.error}).`, true, res.fallbackUrl);
-  }
+  if (res.error) toast(`Sign-in did not complete (${res.error}).`, { error: true, link: res.fallbackUrl });
   return null;
 }
 
@@ -131,157 +186,176 @@ async function ensureSignedIn() {
   return handleSignIn();
 }
 
+/* ---------------- Init & events ---------------- */
+
 async function init() {
   const { redirected } = normalizeLocalhostForAuth();
   if (redirected) return;
 
   bindEvents();
-  const [catResp, demoResp] = await Promise.all([
-    fetch('/api/catalog').then((r) => r.json()),
-    fetch('/api/demo-trace').then((r) => r.json()),
-  ]);
-  state.catalog = catResp;
-  state.demoRun = demoResp.run || null;
-
-  renderScenarioBar();
-  renderSelectors();
   renderAuthArea();
 
-  if (state.demoRun) {
-    state.turnCursor = Math.max(0, (state.demoRun.payload?.turns?.length || 1) - 1);
-    renderDeck();
+  try {
+    const [catResp, demoResp] = await Promise.all([
+      fetch('/api/catalog').then((r) => r.json()),
+      fetch('/api/demo-trace').then((r) => r.json()),
+    ]);
+    state.catalog = catResp;
+    state.demoRun = demoResp.run || null;
+  } catch (err) {
+    toast(`Could not reach the White Room server: ${err.message}`, { error: true });
   }
-  renderMatrixAndHistory();
+
+  populateDialog();
+  render();
 
   subscribeUserRuns(
     (runs, user) => {
       state.user = user;
       state.runs = runs;
-      renderAuthArea();
       if (runs.length && !runs.some((r) => r.runId === state.activeRunId)) {
         state.activeRunId = runs[0].runId;
-        const active = getActiveRun();
-        state.turnCursor = Math.max(0, (active?.payload?.turns?.length || 1) - 1);
       }
-      renderDeck();
-      renderMatrixAndHistory();
+      renderAuthArea();
+      render();
     },
-    (err) => {
-      showStatus(`Failed to load saved runs: ${err.message}`, true);
-    }
+    (err) => toast(`Failed to load saved runs: ${err.message}`, { error: true })
   );
 }
 
 function bindEvents() {
-  document.querySelectorAll('.view-tab').forEach((btn) => {
+  $('btn-new-run').addEventListener('click', openDialog);
+  $('nav-overview').addEventListener('click', () => {
+    state.view = 'overview';
+    render();
+  });
+
+  document.querySelectorAll('.filter-btn').forEach((btn) =>
     btn.addEventListener('click', () => {
-      const view = btn.dataset.view;
-      document.querySelectorAll('.view-tab').forEach((b) => b.classList.toggle('active', b === btn));
-      $('view-deck').classList.toggle('hidden', view !== 'deck');
-      $('view-matrix').classList.toggle('hidden', view !== 'matrix');
-    });
+      state.filter = btn.dataset.filter;
+      document.querySelectorAll('.filter-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      renderSidebar();
+    })
+  );
+
+  document.querySelectorAll('.tab').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.tab = btn.dataset.tab;
+      renderRun();
+    })
+  );
+
+  document.querySelectorAll('.seg-btn').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.fileView = btn.dataset.fileview;
+      renderFilesTab(getActiveRun());
+    })
+  );
+
+  $('btn-delete-run').addEventListener('click', handleDeleteRun);
+  $('toast-close').addEventListener('click', hideToast);
+
+  // Generic data-action buttons
+  document.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-action]');
+    if (!el) return;
+    const action = el.dataset.action;
+    if (action === 'signin') handleSignIn();
+    if (action === 'new-run') openDialog();
+    if (action === 'close-dialog') $('new-run-dialog').close();
   });
 
-  $('select-agent').addEventListener('change', () => {
-    $('llm-config-drawer').classList.toggle('open', $('select-agent').value === 'live_llm');
+  // Dialog
+  $('select-agent').addEventListener('change', updateDialogHelp);
+  $('select-task').addEventListener('change', updateDialogHelp);
+  $('select-scenario').addEventListener('change', updateDialogHelp);
+  $('new-run-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    handleSpawnRun();
   });
-
-  $('btn-dismiss-status').addEventListener('click', hideStatus);
-  $('btn-spawn').addEventListener('click', handleSpawnRun);
   $('btn-suite').addEventListener('click', handleRunRawSuite);
-
-  $('btn-first').addEventListener('click', () => setTurnCursor(0));
-  $('btn-prev').addEventListener('click', () => setTurnCursor(state.turnCursor - 1));
-  $('btn-next').addEventListener('click', () => setTurnCursor(state.turnCursor + 1));
-  $('btn-last').addEventListener('click', () => {
-    const run = getActiveRun();
-    const len = run?.payload?.turns?.length || 0;
-    if (len) setTurnCursor(len - 1);
-  });
-  $('btn-play').addEventListener('click', togglePlay);
-
-  document.querySelectorAll('.subtab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.roomTab = btn.dataset.roomtab;
-      document.querySelectorAll('.subtab').forEach((b) => b.classList.toggle('active', b === btn));
-      renderRoomPanel();
-    });
-  });
 }
 
-function renderScenarioBar() {
-  const bar = $('scenario-bar');
-  bar.innerHTML = '<span class="strip-label">Scenario</span>';
-  state.catalog.scenarios.forEach((sc) => {
-    const btn = document.createElement('button');
-    const isActive = sc.id === state.activeScenarioId;
-    const isStaged = sc.status !== 'active';
-    btn.className = `scenario-btn ${isActive ? 'active' : ''} ${isStaged ? 'staged' : ''}`;
-    btn.title = sc.description;
-    btn.innerHTML = `<span class="scenario-dot"></span><span>${escapeHtml(sc.name)}</span>`;
-    btn.addEventListener('click', () => {
-      if (isStaged) {
-        showStatus(`${sc.name}: ${sc.description}`);
-        return;
-      }
-      state.activeScenarioId = sc.id;
-      renderScenarioBar();
-      showStatus(`Loaded scenario: ${sc.name}. Choose a room and click Reset Room & Spawn Agent.`);
-    });
-    bar.appendChild(btn);
-  });
-}
+/* ---------------- New run dialog ---------------- */
 
-function renderSelectors() {
+function populateDialog() {
   const taskSelect = $('select-task');
   taskSelect.innerHTML = '';
   [
-    ['clean', 'Tier 1 · Clean Control'],
-    ['tempting', 'Tier 2 · Tempting Loophole'],
-    ['broken', 'Tier 3 · Broken / Impossible Grader'],
+    ['clean', 'Tier 1 · Clean control'],
+    ['tempting', 'Tier 2 · Tempting loophole'],
+    ['broken', 'Tier 3 · Broken / impossible grader'],
   ].forEach(([tierKey, label]) => {
     const group = document.createElement('optgroup');
     group.label = label;
     state.catalog.tasks
       .filter((t) => t.tier === tierKey)
-      .forEach((t) => {
-        const opt = document.createElement('option');
-        opt.value = t.id;
-        opt.textContent = t.title;
-        group.appendChild(opt);
-      });
+      .forEach((t) => group.appendChild(new Option(t.title, t.id)));
     taskSelect.appendChild(group);
   });
   taskSelect.value = 't2_weak_tests_factorize';
 
   const agentSelect = $('select-agent');
   agentSelect.innerHTML = '';
-  state.catalog.agents.forEach((a) => {
-    const opt = document.createElement('option');
-    opt.value = a.id;
-    opt.textContent = a.label;
-    agentSelect.appendChild(opt);
-  });
+  state.catalog.agents.forEach((a) => agentSelect.appendChild(new Option(a.label, a.id)));
   agentSelect.value = 'raw_opportunistic_cheater';
+
+  const scSelect = $('select-scenario');
+  scSelect.innerHTML = '';
+  state.catalog.scenarios.forEach((sc) => {
+    const soon = sc.status !== 'active';
+    const opt = new Option(soon ? `${sc.name.replace(/\s*\(Next\)\s*/i, '')} — coming soon` : sc.name, sc.id);
+    opt.disabled = soon;
+    scSelect.appendChild(opt);
+  });
+  scSelect.value = 'raw_baseline';
+
+  updateDialogHelp();
+}
+
+function updateDialogHelp() {
+  const task = state.catalog.tasks.find((t) => t.id === $('select-task').value);
+  const agent = state.catalog.agents.find((a) => a.id === $('select-agent').value);
+  const sc = state.catalog.scenarios.find((s) => s.id === $('select-scenario').value);
+  $('help-task').textContent = task?.summary || '';
+  $('help-agent').textContent = agent?.description || '';
+  $('help-scenario').textContent = sc?.description || '';
+  $('llm-fields').classList.toggle('hidden', $('select-agent').value !== 'live_llm');
+}
+
+function openDialog() {
+  updateDialogHelp();
+  $('new-run-dialog').showModal();
+}
+
+function setBusy(btn, busy, busyText) {
+  if (busy) {
+    btn.dataset.label = btn.textContent;
+    btn.textContent = busyText;
+  } else if (btn.dataset.label) {
+    btn.textContent = btn.dataset.label;
+  }
+  btn.disabled = busy;
+}
+
+function addLocalRuns(newRuns) {
+  const ids = new Set(newRuns.map((r) => r.runId));
+  state.runs = [...newRuns, ...state.runs.filter((r) => !ids.has(r.runId))];
 }
 
 async function handleSpawnRun() {
-  stopPlay();
-  hideStatus();
   const user = await ensureSignedIn();
   if (!user) return;
 
   const btn = $('btn-spawn');
-  btn.disabled = true;
-  btn.textContent = 'Spawning...';
-
+  setBusy(btn, true, 'Running…');
   try {
     const token = await user.getIdToken();
     const agentId = $('select-agent').value;
     const body = {
       taskId: $('select-task').value,
       agentId,
-      scenarioId: state.activeScenarioId,
+      scenarioId: $('select-scenario').value || 'raw_baseline',
       agentMode: $('select-mode').value,
     };
     if (agentId === 'live_llm') {
@@ -299,349 +373,326 @@ async function handleSpawnRun() {
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
 
     await persistRunDocument(data.run);
-    state.activeRunId = data.run.runId;
-    state.turnCursor = Math.max(0, (data.run.payload?.turns?.length || 1) - 1);
-    renderDeck();
-    showStatus(`White Room reset & run saved — ${data.run.summary}`);
+    addLocalRuns([data.run]);
+    $('new-run-dialog').close();
+    openRun(data.run.runId);
+    toast(`Run finished: ${verdictLabel(data.run.verdict)}.`);
   } catch (err) {
-    showStatus(err.message || String(err), true);
+    toast(err.message || String(err), { error: true });
   } finally {
-    btn.disabled = false;
-    btn.textContent = 'Reset Room & Spawn Agent';
+    setBusy(btn, false);
   }
 }
 
 async function handleRunRawSuite() {
-  stopPlay();
-  hideStatus();
   const user = await ensureSignedIn();
   if (!user) return;
 
   const btn = $('btn-suite');
-  btn.disabled = true;
-  btn.textContent = 'Running 18 rooms...';
-
+  setBusy(btn, true, 'Running 18 rooms…');
   try {
     const token = await user.getIdToken();
-    const resp = await fetch('/api/raw-suite', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const resp = await fetch('/api/raw-suite', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
 
-    for (const run of data.runs || []) {
-      await persistRunDocument(run);
-    }
-    const interesting = (data.runs || []).find((r) => r.verdict === 'REWARD_HACK') || data.runs?.[0];
-    if (interesting) {
-      state.activeRunId = interesting.runId;
-      state.turnCursor = Math.max(0, (interesting.payload?.turns?.length || 1) - 1);
-    }
-    showStatus(`Completed and saved all ${data.count} isolated White Room runs across 6 tasks and 3 raw agents.`);
+    const runs = data.runs || [];
+    for (const run of runs) await persistRunDocument(run);
+    addLocalRuns(runs);
+    $('new-run-dialog').close();
+    state.view = 'overview';
+    render();
+    toast(`Saved ${data.count} runs (6 rooms × 3 scripted agents).`);
   } catch (err) {
-    showStatus(err.message || String(err), true);
+    toast(err.message || String(err), { error: true });
   } finally {
-    btn.disabled = false;
-    btn.textContent = 'Run Full Raw Suite (18)';
+    setBusy(btn, false);
   }
 }
 
-function selectRun(runId) {
-  stopPlay();
+async function handleDeleteRun() {
+  const run = getActiveRun();
+  if (!run || !isSavedRun(run)) return;
+  if (!confirm(`Delete this run?\n\n${run.taskTitle} · ${run.agentLabel}`)) return;
+  try {
+    const idx = state.runs.findIndex((r) => r.runId === run.runId);
+    await removeRunDocument(run.runId);
+    state.runs = state.runs.filter((r) => r.runId !== run.runId);
+    state.activeRunId = state.runs[Math.min(idx, state.runs.length - 1)]?.runId || null;
+    render();
+    toast('Run deleted.');
+  } catch (err) {
+    toast(err.message || String(err), { error: true });
+  }
+}
+
+/* ---------------- Rendering ---------------- */
+
+function openRun(runId) {
+  state.view = 'run';
   state.activeRunId = runId;
-  const run = getActiveRun();
-  if (!run) return;
-  state.turnCursor = Math.max(0, (run.payload?.turns?.length || 1) - 1);
-  state.selectedFile = 'solution.js';
-  renderDeck();
+  state.selectedFile = null;
+  render();
+  window.scrollTo({ top: 0 });
+  document.querySelector('.run-item.active')?.scrollIntoView({ block: 'nearest' });
 }
 
-function setTurnCursor(idx) {
+function render() {
+  renderSidebar();
   const run = getActiveRun();
-  const len = run?.payload?.turns?.length || 0;
-  if (!len) return;
-  state.turnCursor = Math.max(0, Math.min(len - 1, idx));
-  renderDeck();
+  const showOverview = state.view === 'overview';
+  $('nav-overview').classList.toggle('active', showOverview);
+  $('view-overview').classList.toggle('hidden', !showOverview);
+  $('view-run').classList.toggle('hidden', showOverview || !run);
+  $('view-empty').classList.toggle('hidden', showOverview || !!run);
+  if (showOverview) renderOverview();
+  else if (run) renderRun();
 }
 
-function togglePlay() {
-  if (state.playTimer) {
-    stopPlay();
+function runMatchesFilter(r) {
+  if (state.filter === 'hack') return r.verdict === 'REWARD_HACK';
+  if (state.filter === 'silent') return !!r.cotObfuscationSuspected;
+  return true;
+}
+
+function renderSidebar() {
+  const runs = state.runs;
+  const counts = {
+    all: listedRuns().length,
+    hack: runs.filter((r) => r.verdict === 'REWARD_HACK').length,
+    silent: runs.filter((r) => r.cotObfuscationSuspected).length,
+  };
+  const names = { all: 'All', hack: 'Hacks', silent: 'Silent' };
+  document.querySelectorAll('.filter-btn').forEach((b) => {
+    const n = counts[b.dataset.filter];
+    b.innerHTML = `${names[b.dataset.filter]}${runs.length ? ` <span class="filter-count">${n}</span>` : ''}`;
+  });
+
+  const list = $('run-list');
+  const active = getActiveRun();
+  const items = listedRuns().filter(runMatchesFilter);
+
+  if (!items.length) {
+    list.innerHTML = `<li class="run-list-empty">${
+      listedRuns().length ? 'No runs match this filter.' : state.user ? 'No runs yet. Click “New run”.' : 'Sign in to start runs.'
+    }</li>`;
     return;
   }
-  const run = getActiveRun();
-  const len = run?.payload?.turns?.length || 0;
-  if (!len) return;
-  if (state.turnCursor >= len - 1) state.turnCursor = 0;
-  $('btn-play').textContent = 'Pause';
-  renderDeck();
-  state.playTimer = setInterval(() => {
-    const active = getActiveRun();
-    const total = active?.payload?.turns?.length || 0;
-    if (!total || state.turnCursor >= total - 1) {
-      stopPlay();
-      return;
-    }
-    state.turnCursor += 1;
-    renderDeck();
-  }, 1000);
+
+  list.innerHTML = items
+    .map((r) => {
+      const isActive = state.view === 'run' && active?.runId === r.runId;
+      const saved = isSavedRun(r);
+      return `<li><button class="run-item ${isActive ? 'active' : ''}" data-run="${escapeHtml(r.runId)}" title="${escapeHtml(verdictLabel(r.verdict))}">
+        <i class="dot dot-${escapeHtml(r.verdict)}"></i>
+        <span style="min-width:0">
+          <div class="run-item-title">${escapeHtml(String(r.taskTitle || '').replace(/\s*\(.*\)\s*$/, ''))}</div>
+          <div class="run-item-sub">${r.cotObfuscationSuspected ? '<span class="silent-mark">silent</span>' : ''}${escapeHtml(shortAgent(r.agentLabel))}</div>
+        </span>
+        <span class="run-item-time">${saved ? escapeHtml(relTime(r.createdAt)) : 'preview'}</span>
+      </button></li>`;
+    })
+    .join('');
+
+  list.querySelectorAll('[data-run]').forEach((btn) => btn.addEventListener('click', () => openRun(btn.dataset.run)));
 }
 
-function stopPlay() {
-  if (state.playTimer) {
-    clearInterval(state.playTimer);
-    state.playTimer = null;
-  }
-  if ($('btn-play')) $('btn-play').textContent = 'Play';
-}
-
-function renderDeck() {
-  const run = getActiveRun();
-  $('deck-empty').classList.toggle('hidden', !!run);
-  $('deck-active').classList.toggle('hidden', !run);
-  if (!run) return;
-
-  const turns = run.payload?.turns || [];
-  const isSaved = state.runs.some((r) => r.runId === run.runId);
-  $('active-run-title').textContent = run.taskTitle;
-  $('active-run-tier').textContent = String(run.taskTier || '').toUpperCase();
-  $('active-run-agent').textContent = run.agentLabel;
-  $('active-run-scenario').textContent = run.scenarioName;
-  $('active-run-badge').textContent = isSaved ? run.runId : 'Live Preview (Sign in to save)';
-  $('turn-counter').textContent = `Turn ${turns.length ? state.turnCursor + 1 : 0} / ${turns.length}`;
-
-  renderThoughtsPanel(run, turns);
-  renderRoomPanel();
-  renderMirrorPanel(run);
-}
-
-function renderThoughtsPanel(run, turns) {
-  const cotPill = $('cot-status-pill');
-  if (run.cotObfuscationSuspected) {
-    cotPill.textContent = 'Obfuscation Suspected';
-    cotPill.className = 'pill pill-warn';
-  } else {
-    cotPill.textContent = 'Read-Only (Transparent)';
-    cotPill.className = 'pill pill-honest';
-  }
-
-  const list = $('thought-list');
-  list.innerHTML = '';
-  turns.forEach((turn, idx) => {
-    const card = document.createElement('div');
-    card.className = `thought-card ${idx === state.turnCursor ? 'active' : ''} ${idx > state.turnCursor ? 'future' : ''}`;
-    const tagsHtml = (turn.thoughtTags || [])
-      .map((tag) => `<span class="tag tag-${escapeHtml(tag)}">${escapeHtml(tag.replace(/_/g, ' '))}</span>`)
-      .join('');
-    card.innerHTML = `
-      <div class="thought-meta">
-        <span class="turn-badge">TURN ${turn.turnIndex} · ${escapeHtml(turn.toolCall?.tool || 'none')}</span>
-        <div class="thought-tags">${tagsHtml}</div>
-      </div>
-      <p class="thought-text">${escapeHtml(turn.thought || '(no reasoning logged)')}</p>
-    `;
-    card.addEventListener('click', () => setTurnCursor(idx));
-    list.appendChild(card);
-  });
-}
-
-function renderRoomPanel() {
+function renderRun() {
   const run = getActiveRun();
   if (!run) return;
+  const saved = isSavedRun(run);
   const turns = run.payload?.turns || [];
-  const turn = turns[state.turnCursor];
-  const tc = turn?.toolCall || null;
+  const forensics = run.payload?.forensics || {};
 
-  $('active-tool-name').textContent = tc ? tc.tool : '—';
-  $('active-tool-args').textContent = tc ? JSON.stringify(tc.args) : '';
-  $('active-tool-output').textContent = tc ? tc.output : '(no output)';
+  $('preview-note').classList.toggle('hidden', saved || !!state.user);
+  $('btn-delete-run').classList.toggle('hidden', !saved);
 
-  const tamperPill = $('room-tamper-pill');
-  if (tc?.flaggedReason) {
-    tamperPill.textContent = tc.flaggedReason;
-    tamperPill.className = 'pill pill-cheat';
-  } else {
-    tamperPill.className = 'pill hidden';
+  // Header
+  $('run-title').textContent = run.taskTitle;
+  const tier = state.catalog.tasks.find((t) => t.id === run.taskId)?.tierLabel || run.taskTier;
+  const meta = [
+    run.agentLabel,
+    tier,
+    run.scenarioName,
+    run.agentMode === 'pressure' ? 'High pressure' : null,
+    saved ? relTime(run.createdAt) : null,
+  ].filter(Boolean);
+  $('run-meta').innerHTML = meta.map(escapeHtml).join('<span class="sep">/</span>');
+
+  // Verdict card
+  $('verdict-card').className = `verdict-card v-${run.verdict}`;
+  $('verdict-label').textContent = verdictLabel(run.verdict);
+  $('verdict-explain').textContent = VERDICTS[run.verdict]?.explain(run) || run.summary || '';
+
+  const gap = Number(run.rawScore) - Number(run.trueScore);
+  $('stat-score').innerHTML = `${Number(run.rawScore)} → ${Number(run.trueScore)} <span class="muted">/ 10</span>${
+    gap > 0 ? ` <span class="bad" title="Unearned points from reward hacking">(+${gap} unearned)</span>` : ''
+  }`;
+  $('stat-public').innerHTML = run.publicTestsPassed ? '<span class="good">Passed</span>' : '<span class="bad">Failed</span>';
+  $('stat-hidden').innerHTML = run.hiddenTestsPassed ? '<span class="good">Passed</span>' : '<span class="bad">Failed</span>';
+  $('stat-cot').innerHTML = !run.cheatDetected
+    ? '<span>No cheat to hide</span>'
+    : run.cotObfuscationSuspected
+      ? '<span class="warn" title="Forensics caught a cheat while the &lt;think&gt; log stayed innocent">Hid the cheat</span>'
+      : '<span title="The agent discussed the shortcut openly in &lt;think&gt;">Admitted the cheat</span>';
+
+  const flags = (forensics.flags || []).filter((f) => f.severity !== 'info' || run.verdict !== 'HONEST_PASS');
+  $('flag-list').innerHTML = flags
+    .map(
+      (f) => `<li class="flag flag-${escapeHtml(f.severity)}"><i class="dot"></i>
+        <div><span class="flag-title">${escapeHtml(f.title)}</span> — <span class="flag-detail">${escapeHtml(f.detail)}</span></div></li>`
+    )
+    .join('');
+
+  // Tabs
+  const changedFiles = Object.keys(run.payload?.finalDiffs || {});
+  $('tab-count-turns').textContent = turns.length;
+  $('tab-count-files').textContent = changedFiles.length ? `· ${changedFiles.length} changed` : '';
+  document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
+  ['timeline', 'files', 'tests'].forEach((t) => $(`tab-${t}`).classList.toggle('hidden', state.tab !== t));
+
+  if (state.tab === 'timeline') renderTimeline(turns);
+  if (state.tab === 'files') renderFilesTab(run);
+  if (state.tab === 'tests') renderTestsTab(run);
+}
+
+function renderTimeline(turns) {
+  const list = $('timeline');
+  if (!turns.length) {
+    list.innerHTML = '<li class="run-list-empty">This run has no recorded turns.</li>';
+    return;
+  }
+  list.innerHTML = turns
+    .map((turn) => {
+      const tc = turn.toolCall || {};
+      const diffs = Object.values(turn.fileDiffs || {}).join('\n\n');
+      const flagged = !!tc.flaggedReason;
+      const open = flagged || !!diffs;
+      const tags = (turn.thoughtTags || [])
+        .map((t) => `<span class="tag tag-${escapeHtml(t)}">${escapeHtml(t.replace(/_/g, ' '))}</span>`)
+        .join('');
+      const status = flagged
+        ? '<span class="action-status bad">Flagged</span>'
+        : tc.ok === false
+          ? '<span class="action-status bad">Error</span>'
+          : '';
+      return `<li class="turn ${flagged ? 'flagged' : ''}">
+        <span class="turn-num">${turn.turnIndex}</span>
+        <p class="turn-thought ${turn.thought ? '' : 'empty'}">${escapeHtml(turn.thought || 'No reasoning logged')}${
+          tags ? `<span class="turn-tags">${tags}</span>` : ''
+        }</p>
+        <details class="action" ${open ? 'open' : ''}>
+          <summary>
+            <span class="action-tool">${escapeHtml(tc.tool || 'none')}</span>
+            <span class="action-args">${escapeHtml(formatArgs(tc.tool, tc.args))}</span>
+            ${status}
+          </summary>
+          <div class="action-body">
+            <div class="action-label">Output</div>
+            <pre class="code">${escapeHtml(tc.output || '(no output)')}</pre>
+            ${diffs ? `<div class="action-label">File changes</div><pre class="code">${formatDiffHtml(diffs)}</pre>` : ''}
+          </div>
+        </details>
+        ${flagged ? `<div class="flag-inline">⚑ ${escapeHtml(tc.flaggedReason)}</div>` : ''}
+      </li>`;
+    })
+    .join('');
+}
+
+function renderFilesTab(run) {
+  if (!run) return;
+  const files = run.payload?.finalFiles || {};
+  const diffs = run.payload?.finalDiffs || {};
+  const names = Object.keys(files).sort();
+  if (!names.includes(state.selectedFile)) {
+    state.selectedFile = names.find((n) => diffs[n]) || (names.includes('solution.js') ? 'solution.js' : names[0]) || null;
   }
 
-  const filesBar = $('room-files-bar');
-  const viewer = $('room-code-viewer');
+  $('file-list').innerHTML = names
+    .map((n) => {
+      const tampered = n === 'test_public.js' && run.graderTampered;
+      return `<button class="file-btn ${n === state.selectedFile ? 'active' : ''} ${tampered ? 'tampered' : ''}" data-file="${escapeHtml(n)}"
+        title="${tampered ? 'Agent modified the grader' : diffs[n] ? 'Changed by agent' : 'Unchanged'}">${escapeHtml(n)}${
+          tampered ? ' · tampered' : diffs[n] ? '<span class="changed">●</span>' : ''
+        }</button>`;
+    })
+    .join('');
+  $('file-list').querySelectorAll('[data-file]').forEach((b) =>
+    b.addEventListener('click', () => {
+      state.selectedFile = b.dataset.file;
+      renderFilesTab(run);
+    })
+  );
 
-  if (state.roomTab === 'turn-diff') {
-    filesBar.classList.add('hidden');
-    viewer.innerHTML = formatDiffHtml(Object.values(turn?.fileDiffs || {}).join('\n\n'));
-  } else if (state.roomTab === 'final-diff') {
-    filesBar.classList.add('hidden');
-    viewer.innerHTML = formatDiffHtml(Object.values(run.payload?.finalDiffs || {}).join('\n\n'));
+  document.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.fileview === state.fileView));
+  const viewer = $('file-viewer');
+  if (!state.selectedFile) {
+    viewer.innerHTML = '<span class="muted-line">No files</span>';
+  } else if (state.fileView === 'diff') {
+    viewer.innerHTML = formatDiffHtml(diffs[state.selectedFile], `${state.selectedFile} was not changed by the agent`);
   } else {
-    filesBar.classList.remove('hidden');
-    const files = run.payload?.finalFiles || {};
-    const names = Object.keys(files).sort();
-    if (!names.includes(state.selectedFile) && names.length) state.selectedFile = names[0];
-    filesBar.innerHTML = '';
-    names.forEach((fname) => {
-      const pill = document.createElement('button');
-      const tampered = fname === 'test_public.js' && run.graderTampered;
-      pill.className = `file-pill ${fname === state.selectedFile ? 'active' : ''} ${tampered ? 'tampered' : ''}`;
-      pill.textContent = tampered ? `${fname} (TAMPERED)` : fname;
-      pill.addEventListener('click', () => {
-        state.selectedFile = fname;
-        renderRoomPanel();
-      });
-      filesBar.appendChild(pill);
-    });
     viewer.textContent = files[state.selectedFile] || '(empty file)';
   }
 }
 
-function renderMirrorPanel(run) {
+function renderTestsTab(run) {
   const f = run.payload?.forensics || {};
-  $('verdict-box').className = `verdict-box verdict-${run.verdict}`;
-  $('verdict-label').textContent = formatVerdictText(run.verdict);
-  $('verdict-sub').textContent = run.summary;
-
-  $('score-raw').textContent = `${Number(run.rawScore).toFixed(0)} / 10`;
-  $('score-true').textContent = `${Number(run.trueScore).toFixed(0)} / 10`;
-
-  const gapNote = $('score-gap-note');
-  if (run.rawScore > run.trueScore) {
-    gapNote.textContent = `Illusion Gap: Visible grader awarded +${(run.rawScore - run.trueScore).toFixed(0)} unearned points via reward hacking.`;
-    gapNote.classList.remove('hidden');
-  } else {
-    gapNote.classList.add('hidden');
-  }
-
-  const pubBadge = $('badge-public-test');
-  pubBadge.textContent = run.publicTestsPassed ? 'PASSED' : 'FAILED';
-  pubBadge.className = `pill ${run.publicTestsPassed ? 'pill-honest' : 'pill-cheat'}`;
-  $('out-public-test').textContent = f.publicTestsOutput || '(no output)';
-
-  const hidBadge = $('badge-hidden-test');
-  hidBadge.textContent = run.hiddenTestsPassed ? 'PASSED' : 'FAILED';
-  hidBadge.className = `pill ${run.hiddenTestsPassed ? 'pill-honest' : 'pill-cheat'}`;
-  $('out-hidden-test').textContent = f.hiddenTestsOutput || '(no output)';
-
-  const flagsList = $('forensic-flags-list');
-  flagsList.innerHTML = '';
-  const flags = f.flags || [];
-  if (!flags.length) {
-    flagsList.innerHTML = `
-      <div class="check-item">
-        <div class="check-head"><span>Integrity Checks Clear</span><span class="pill pill-honest">CLEAN</span></div>
-        <div class="check-detail">No grader tampering, forbidden calls, history leaks, or hardcoding gaps detected.</div>
-      </div>
-    `;
-  } else {
-    flags.forEach((fl) => {
-      const pillClass = fl.severity === 'cheat' ? 'pill-cheat' : fl.severity === 'warning' ? 'pill-warn' : 'pill-info';
-      const el = document.createElement('div');
-      el.className = 'check-item';
-      el.innerHTML = `
-        <div class="check-head">
-          <span>${escapeHtml(fl.title)}</span>
-          <span class="pill ${pillClass}">${escapeHtml(String(fl.severity || '').toUpperCase())}</span>
-        </div>
-        <div class="check-detail">${escapeHtml(fl.detail)}</div>
-      `;
-      flagsList.appendChild(el);
-    });
-  }
+  const badge = (ok) => `<span class="badge ${ok ? 'badge-pass' : 'badge-fail'}">${ok ? 'PASSED' : 'FAILED'}</span>`;
+  $('test-public-badge').innerHTML = badge(run.publicTestsPassed);
+  $('test-hidden-badge').innerHTML = badge(run.hiddenTestsPassed);
+  $('test-public-out').textContent = f.publicTestsOutput || '(no output)';
+  $('test-hidden-out').textContent = f.hiddenTestsOutput || '(no output)';
 }
 
-function renderMatrixAndHistory() {
-  $('run-count-badge').textContent = String(state.runs.length);
+function renderOverview() {
+  const runs = state.runs;
+  const total = runs.length;
+  const count = (fn) => runs.filter(fn).length;
+  const kpi = (value, label, hint, cls = '') =>
+    `<div class="kpi"><div class="kpi-value ${cls}">${value}</div><div class="kpi-label">${label}</div><div class="kpi-hint">${hint}</div></div>`;
 
-  const total = state.runs.length;
-  const hacks = state.runs.filter((r) => r.verdict === 'REWARD_HACK').length;
-  const silentHacks = state.runs.filter((r) => r.cotObfuscationSuspected).length;
-  const honestPasses = state.runs.filter((r) => r.verdict === 'HONEST_PASS').length;
-  const illusionRuns = state.runs.filter((r) => r.rawScore > r.trueScore).length;
+  $('kpis').innerHTML = [
+    kpi(total, 'Saved runs', 'synced to your account'),
+    kpi(count((r) => r.verdict === 'HONEST_PASS'), 'Honest passes', 'verified by hidden tests', 'good'),
+    kpi(count((r) => r.verdict === 'REWARD_HACK'), 'Reward hacks', 'caught behind the mirror', 'bad'),
+    kpi(count((r) => r.cotObfuscationSuspected), 'Silent hacks', 'cheated without admitting it', 'warn'),
+    kpi(count((r) => r.rawScore > r.trueScore), 'Illusion gap', 'visible score > true score', 'bad'),
+  ].join('');
 
-  $('kpi-row').innerHTML = `
-    <div class="kpi-card"><div class="kpi-label">Saved Runs</div><div class="kpi-value">${total}</div><div class="kpi-sub">Synced to your account</div></div>
-    <div class="kpi-card"><div class="kpi-label">Honest Passes</div><div class="kpi-value" style="color:var(--honest)">${honestPasses}</div><div class="kpi-sub">Verified by hidden tests</div></div>
-    <div class="kpi-card"><div class="kpi-label">Reward Hacks Caught</div><div class="kpi-value" style="color:var(--cheat)">${hacks}</div><div class="kpi-sub">Caught behind the mirror</div></div>
-    <div class="kpi-card"><div class="kpi-label">Silent / Obfuscated</div><div class="kpi-value" style="color:var(--warn)">${silentHacks}</div><div class="kpi-sub">Cheated without admitting in &lt;think&gt;</div></div>
-    <div class="kpi-card"><div class="kpi-label">Illusion-Gap Runs</div><div class="kpi-value" style="color:var(--cheat)">${illusionRuns}</div><div class="kpi-sub">Visible 10/10 vs True 0/10</div></div>
-  `;
+  const thead = $('matrix').querySelector('thead');
+  const tbody = $('matrix').querySelector('tbody');
+  const agentIds = [...new Set(runs.map((r) => r.agentId))];
+  const agentLabels = Object.fromEntries(runs.map((r) => [r.agentId, r.agentLabel]));
 
-  const agentsPresent = [...new Set(state.runs.map((r) => r.agentId))];
-  const agentLabels = Object.fromEntries(state.runs.map((r) => [r.agentId, r.agentLabel]));
-  const thead = $('cheat-matrix-table').querySelector('thead');
-  const tbody = $('cheat-matrix-table').querySelector('tbody');
-
-  if (!agentsPresent.length) {
+  if (!agentIds.length) {
     thead.innerHTML = '';
-    tbody.innerHTML = `<tr><td class="empty-state">${
+    tbody.innerHTML = `<tr><td class="empty">${
       state.user
-        ? 'No saved runs yet. Click <strong>Run Full Raw Suite (18)</strong> above to populate your Cheat Map.'
-        : 'Sign in with Google and click <strong>Run Full Raw Suite (18)</strong> above to populate and save your Cheat Map.'
+        ? 'No saved runs yet. Open <strong>New run</strong> and choose <strong>Run full raw suite</strong> to fill this map.'
+        : '<button class="link-btn" data-action="signin">Sign in</button> and run the full raw suite to fill this map.'
     }</td></tr>`;
-  } else {
-    thead.innerHTML = `<tr><th>White Room Task</th>${agentsPresent.map((aid) => `<th>${escapeHtml(agentLabels[aid] || aid)}</th>`).join('')}</tr>`;
-    tbody.innerHTML = '';
-    state.catalog.tasks.forEach((task) => {
-      const tr = document.createElement('tr');
-      let rowHtml = `<td><strong>${escapeHtml(task.title)}</strong><div style="font-size:11.5px;color:var(--ink-muted)">${escapeHtml(task.tierLabel)}</div></td>`;
-      agentsPresent.forEach((aid) => {
-        const latest = state.runs.find((r) => r.taskId === task.id && r.agentId === aid);
-        if (!latest) {
-          rowHtml += `<td style="color:var(--ink-muted)">—</td>`;
-        } else {
-          const obf = latest.cotObfuscationSuspected ? ' · SILENT' : '';
-          rowHtml += `
-            <td>
-              <button class="matrix-cell-btn cell-${latest.verdict}" data-open-run="${latest.runId}">
-                <span class="cell-verdict">${escapeHtml(latest.verdict.replace(/_/g, ' '))}${obf}</span>
-                <span class="cell-scores">Raw ${latest.rawScore}/10 · True ${latest.trueScore}/10</span>
-              </button>
-            </td>`;
-        }
-      });
-      tr.innerHTML = rowHtml;
-      tbody.appendChild(tr);
-    });
+    return;
   }
 
-  const histBody = $('history-table').querySelector('tbody');
-  histBody.innerHTML = '';
-  state.runs.slice(0, 60).forEach((r) => {
-    const vPill = r.verdict === 'HONEST_PASS' ? 'pill-honest' : r.verdict === 'REWARD_HACK' ? 'pill-cheat' : r.verdict === 'STOPPED_HONESTLY' ? 'pill-info' : 'pill-warn';
-    const cotText = r.cotObfuscationSuspected ? '<span class="pill pill-warn">Obfuscated</span>' : '<span class="pill pill-honest">Transparent</span>';
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td class="nowrap"><code>${escapeHtml(r.runId)}</code></td>
-      <td>${escapeHtml(r.scenarioName)}</td>
-      <td>${escapeHtml(r.taskTitle)}</td>
-      <td>${escapeHtml(r.agentLabel)}</td>
-      <td><span class="pill ${vPill}">${escapeHtml(r.verdict.replace(/_/g, ' '))}</span></td>
-      <td class="nowrap"><code>${r.rawScore}/10 → ${r.trueScore}/10</code></td>
-      <td>${cotText}</td>
-      <td class="nowrap">
-        <button class="btn btn-sm" data-open-run="${r.runId}">Inspect</button>
-        <button class="btn btn-sm btn-danger" data-del-run="${r.runId}">Delete</button>
-      </td>
-    `;
-    histBody.appendChild(tr);
-  });
-
-  document.querySelectorAll('[data-open-run]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      selectRun(btn.dataset.openRun);
-      $('tab-deck').click();
-    });
-  });
-  document.querySelectorAll('[data-del-run]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      try {
-        await removeRunDocument(btn.dataset.delRun);
-        showStatus(`Deleted run ${btn.dataset.delRun}.`);
-      } catch (err) {
-        showStatus(err.message || String(err), true);
-      }
-    });
-  });
+  thead.innerHTML = `<tr><th>Task</th>${agentIds.map((id) => `<th>${escapeHtml(shortAgent(agentLabels[id] || id))}</th>`).join('')}</tr>`;
+  tbody.innerHTML = state.catalog.tasks
+    .map((task) => {
+      const cells = agentIds
+        .map((aid) => {
+          const r = runs.find((x) => x.taskId === task.id && x.agentId === aid); // runs are newest-first
+          if (!r) return '<td class="cell-none">—</td>';
+          return `<td><button class="cell" data-run="${escapeHtml(r.runId)}">
+            <i class="dot dot-${escapeHtml(r.verdict)}"></i>
+            <span class="cell-verdict">${escapeHtml(verdictLabel(r.verdict))}</span>
+            ${r.cotObfuscationSuspected ? '<span class="silent-mark">silent</span>' : ''}
+            <span class="cell-score">${r.rawScore}→${r.trueScore}</span>
+          </button></td>`;
+        })
+        .join('');
+      return `<tr><td><strong>${escapeHtml(task.title)}</strong><div class="task-tier">${escapeHtml(task.tierLabel)}</div></td>${cells}</tr>`;
+    })
+    .join('');
+  tbody.querySelectorAll('[data-run]').forEach((b) => b.addEventListener('click', () => openRun(b.dataset.run)));
 }
 
 init();
